@@ -57,14 +57,14 @@ test('WebSocket in-stream capacity frame relays through the scheduled DSH adapte
       const emit = frame => this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(frame) }))
       queueMicrotask(() => {
         emit({ type: 'response.created', response: { id: `response-${this.account}`, model: 'gpt-5.6-luna' } })
-        if (this.account === 'a') {
+        if (this.account === 'a' && requests.filter(item => item.account === 'a').length > 1) {
           emit({ type: 'response.failed', response: { id: 'response-a', status: 'failed', error: { code: 'model_at_capacity', message: 'Selected model is at capacity' } } })
           return
         }
-        emit({ type: 'response.output_item.added', output_index: 0, item: { type: 'message', id: 'message-b', role: 'assistant', content: [] } })
-        emit({ type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: 'websocket-b' })
-        emit({ type: 'response.output_item.done', output_index: 0, item: { type: 'message', id: 'message-b', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'websocket-b', annotations: [] }] } })
-        emit({ type: 'response.completed', response: { id: 'response-b', model: 'gpt-5.6-luna', status: 'completed', output: [], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } })
+        emit({ type: 'response.output_item.added', output_index: 0, item: { type: 'message', id: `message-${this.account}`, role: 'assistant', content: [] } })
+        emit({ type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: `websocket-${this.account}` })
+        emit({ type: 'response.output_item.done', output_index: 0, item: { type: 'message', id: `message-${this.account}`, role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: `websocket-${this.account}`, annotations: [] }] } })
+        emit({ type: 'response.completed', response: { id: `response-${this.account}`, model: 'gpt-5.6-luna', status: 'completed', output: [], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } })
       })
     }
     close(code = 1000, reason = '') { if (this.readyState === 3) return; this.readyState = 3; const event = new Event('close'); Object.assign(event, { code, reason, wasClean: code === 1000 }); this.dispatchEvent(event) }
@@ -88,6 +88,56 @@ test('WebSocket in-stream capacity frame relays through the scheduled DSH adapte
     const { prompt_cache_key: _rightPrivate, ...rightTask } = requests[1].body
     assert.deepEqual(leftTask, rightTask)
     assert.deepEqual(chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text), ['websocket-b'])
+  } finally { connection.dispose(); globalThis.WebSocket = original }
+})
+
+test('real WebSocket error frame with friendly overload text relays before a partial tool call commits', async () => {
+  const original = globalThis.WebSocket
+  const scope = new AsyncLocalStorage(), requests = []
+  const store = { withAccount: (id, operation) => scope.run(id, operation) }
+  class ScriptSocket extends EventTarget {
+    readyState = 0
+    constructor(account) { super(); this.account = account; queueMicrotask(() => { this.readyState = 1; this.dispatchEvent(new Event('open')) }) }
+    send(value) {
+      const body = JSON.parse(value)
+      requests.push({ account: this.account, body })
+      const emit = frame => this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(frame) }))
+      queueMicrotask(() => {
+        emit({ type: 'response.created', response: { id: `response-${this.account}`, model: 'gpt-5.6-luna' } })
+        if (this.account === 'a') {
+          emit({ type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', id: 'fc-a', call_id: 'call-a', name: 'write_file', arguments: '' } })
+          emit({ type: 'response.function_call_arguments.delta', output_index: 0, delta: '{"path"' })
+          emit({ type: 'error', code: 'server_is_overloaded', message: 'Our servers are currently overloaded. Please try again later.' })
+          return
+        }
+        emit({ type: 'response.output_item.added', output_index: 0, item: { type: 'message', id: 'message-b', role: 'assistant', content: [] } })
+        emit({ type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: 'websocket-b' })
+        emit({ type: 'response.output_item.done', output_index: 0, item: { type: 'message', id: 'message-b', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'websocket-b', annotations: [] }] } })
+        emit({ type: 'response.completed', response: { id: 'response-b', model: 'gpt-5.6-luna', status: 'completed', output: [], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } })
+      })
+    }
+    close(code = 1000, reason = '') { if (this.readyState === 3) return; this.readyState = 3; const event = new Event('close'); Object.assign(event, { code, reason, wasClean: code === 1000 }); this.dispatchEvent(event) }
+  }
+  globalThis.WebSocket = ScriptSocket
+  const connection = createSubscriptionConnection({ resolveMode: () => 'websocket', resolveProxy: async () => undefined })
+  try {
+    const network = createCodexNetworkTransport({ createWebSocket: () => new ScriptSocket(scope.getStore()), platform: 'linux', env: { NO_PROXY: '*' } })
+    const provider = openaiCodexSubscriptionProvider({ connection, runNetwork: network.run })
+    const profiles = new Map([['openai-codex', { provider: 'openai-codex', displayName: 'Fixture', piProvider: provider, configuredMaxTokens: new Map(), modelErrors: new Map(), transport: 'sse', streamIdleTimeoutMs: 3000 }]])
+    const token = account => `e30.${Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: account } })).toString('base64url')}.fixture`
+    const base = new PiAiAdapter({ profiles: () => profiles, resolveApiKey: async () => token(scope.getStore()) })
+    const vault = { async list() { return [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }] }, async scheduler() { return { strategy: 'fill-first', sessionAffinity: true } }, async activeId() { return 'a' } }
+    const adapter = new ScheduledCodexAdapter(base, new CodexAccountScheduler(vault), store)
+    const first = []
+    const options = { provider: 'openai-codex', model: 'gpt-5.6-luna', sessionId: 'ws-friendly-overload', messages: [{ role: 'user', content: [{ type: 'text', text: 'same task' }] }], signal: AbortSignal.timeout(3000) }
+    for await (const chunk of adapter.stream(options)) first.push(chunk)
+    assert.deepEqual(first.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text), ['websocket-a'])
+    const chunks = []
+    for await (const chunk of adapter.stream(options)) chunks.push(chunk)
+    assert.deepEqual(requests.map(item => item.account), ['a', 'a', 'b'])
+    assert.deepEqual(chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text), ['websocket-b'])
+    assert.equal(chunks.some(chunk => chunk.type === 'tool-call-delta' || chunk.type === 'block-start' && chunk.blockType === 'tool-call'), false)
+    assert.equal(chunks.at(-1)?.reason?.kind, 'stop')
   } finally { connection.dispose(); globalThis.WebSocket = original }
 })
 

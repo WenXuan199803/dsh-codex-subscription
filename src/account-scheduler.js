@@ -1,4 +1,5 @@
 import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
+import { withUpstreamFailureCapture } from './upstream-failure-capture.js'
 
 const TRANSPORT_CODES = new Set([
   'ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ECONNRESET', 'EPIPE',
@@ -36,7 +37,9 @@ function classifyFailure(failure = {}) {
     || ['USAGE_LIMIT_REACHED', 'QUOTA_EXHAUSTED', 'INSUFFICIENT_QUOTA'].includes(code)) {
     return { retryable: true, scope: 'model', reason: 'quota', cooldownMs: resetDelayFromMessage(message) ?? retryAfterMs ?? 15 * 60 * 1000 }
   }
-  if (/OVERLOAD|CAPACITY/u.test(code) || /server_is_overloaded|selected model is at capacity|model_at_capacity/iu.test(message)) {
+  if (/OVERLOAD|CAPACITY/u.test(code) || code === 'SERVICE_UNAVAILABLE_ERROR'
+    || /server_is_overloaded|selected model is at capacity|model_at_capacity/iu.test(message)
+    || /\b(?:servers?|services?|providers?|models?)\b.{0,80}\b(?:overload(?:ed)?|at capacity)\b/iu.test(message)) {
     return { retryable: true, scope: 'provider', reason: 'transient', cooldownMs: retryAfterMs ?? 10 * 1000 }
   }
   if (status === 429 || code.includes('RATE_LIMIT')) {
@@ -287,17 +290,17 @@ export async function runScheduledAccountOperation({ scheduler, store, sessionId
   throw lastError
 }
 
-async function* scopedIterator(store, accountId, iterable) {
-  const iterator = store.withAccount(accountId, () => iterable[Symbol.asyncIterator]())
+async function* scopedIterator(store, accountId, iterable, failureCapture) {
+  const iterator = withUpstreamFailureCapture(failureCapture, () => store.withAccount(accountId, () => iterable[Symbol.asyncIterator]()))
   try {
     while (true) {
-      const step = await store.withAccount(accountId, () => iterator.next())
+      const step = await withUpstreamFailureCapture(failureCapture, () => store.withAccount(accountId, () => iterator.next()))
       if (step.done) return
       yield step.value
     }
   } finally {
     if (typeof iterator.return === 'function') {
-      await store.withAccount(accountId, () => iterator.return()).catch(() => {})
+      await withUpstreamFailureCapture(failureCapture, () => store.withAccount(accountId, () => iterator.return())).catch(() => {})
     }
   }
 }
@@ -364,13 +367,14 @@ export class ScheduledCodexAdapter extends LlmAdapter {
       if (!account) break
       excluded.add(account.id)
       const staged = []
+      const failureCapture = {}
       let failed = false
       try {
-        const iterable = this.store.withAccount(account.id, () => dispatch(accountSafeOptions(options, account.id)))
-        for await (const chunk of scopedIterator(this.store, account.id, iterable)) {
+        const iterable = withUpstreamFailureCapture(failureCapture, () => this.store.withAccount(account.id, () => dispatch(accountSafeOptions(options, account.id))))
+        for await (const chunk of scopedIterator(this.store, account.id, iterable, failureCapture)) {
           if (chunk?.type === 'finish' && ['error', 'aborted'].includes(chunk.reason?.kind)) {
             if (options.signal?.aborted) throw options.signal.reason ?? new Error('Request aborted')
-            const classified = this.scheduler.markFailure(account.id, chunk.reason.failure, options.model)
+            const classified = this.scheduler.markFailure(account.id, failureCapture.failure ?? chunk.reason.failure, options.model)
             if (!classified.retryable) {
               for (const item of staged) yield item
               yield chunk
@@ -395,7 +399,7 @@ export class ScheduledCodexAdapter extends LlmAdapter {
         }
         if (failed) continue
         const failure = { code: 'CODEX_STREAM_INCOMPLETE', message: 'Codex stream ended before finish' }
-        const classified = this.scheduler.markFailure(account.id, failure, options.model)
+        const classified = this.scheduler.markFailure(account.id, failureCapture.failure ?? failure, options.model)
         attempts.push({ label: account.label, reason: classified.reason, scope: classified.scope })
         transientInRound ||= ['transport', 'provider'].includes(classified.scope)
         lastError = new LlmError(failure.message, failure.code)
@@ -406,7 +410,7 @@ export class ScheduledCodexAdapter extends LlmAdapter {
           message: error instanceof Error ? error.message : String(error),
           ...(Number.isInteger(error?.status) ? { status: error.status } : {}),
         }
-        const classified = this.scheduler.markFailure(account.id, failure, options.model)
+        const classified = this.scheduler.markFailure(account.id, failureCapture.failure ?? failure, options.model)
         if (!classified.retryable) throw error
         attempts.push({ label: account.label, reason: classified.reason, scope: classified.scope })
         transientInRound ||= ['transport', 'provider'].includes(classified.scope)

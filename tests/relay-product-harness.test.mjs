@@ -420,6 +420,22 @@ test('mid-text stream failure must not leak partial output or terminate while B 
   assert.deepEqual(scenario.requests.filter(item => item.path.includes('/responses')).map(item => item.account), ['a', 'b'])
 })
 
+test('friendly HTTP-200 SSE overload with a partial tool call relays without exposing the fragment', async t => {
+  const scenario = { requests: [], respond: account => account === 'a' ? { events: [
+    { type: 'response.created', response: { id: 'friendly', model: 'gpt-5.6-luna' } },
+    { type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', id: 'fc-friendly', call_id: 'call-friendly', name: 'write_file', arguments: '' } },
+    { type: 'response.function_call_arguments.delta', output_index: 0, delta: '{"path"' },
+    { type: 'error', code: 'server_is_overloaded', message: 'Our servers are currently overloaded. Please try again later.' },
+  ] } : {} }
+  const product = await fixture(t, scenario)
+  await addAccounts(product)
+  const chunks = await run(product, 'friendly-overload')
+  assert.deepEqual(scenario.requests.filter(item => item.path.includes('/responses')).map(item => item.account), ['a', 'b'])
+  assert.deepEqual(chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text), ['ok-b'])
+  assert.equal(chunks.some(chunk => chunk.type === 'tool-call-delta' || chunk.type === 'block-start' && chunk.blockType === 'tool-call'), false)
+  assert.equal(chunks.at(-1)?.reason?.kind, 'stop')
+})
+
 test('every pre-finish SSE boundary may fail without committing partial DSH output or tools', async t => {
   const created = { type: 'response.created', response: { id: 'boundary' } }
   const emptyText = { type: 'response.output_item.added', output_index: 0, item: { type: 'message', id: 'partial', role: 'assistant', content: [] } }

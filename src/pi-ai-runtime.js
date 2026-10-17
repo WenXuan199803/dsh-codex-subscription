@@ -6,6 +6,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { officialCodexRequest } from './codex-request.js'
 import { normalizeTransportEvent } from './transport-failure.js'
 import { guardSseModel } from './model-integrity.js'
+import { captureUpstreamFailureFrame, currentUpstreamFailureCapture } from './upstream-failure-capture.js'
 import {
   CONTEXT_MODE_CUSTOM,
   CONTEXT_MODE_EXTENDED,
@@ -122,6 +123,7 @@ export function openaiCodexSubscriptionProvider({
     const relayMetadata = {}
     const start = () => {
       if (ready) return ready
+      const failureCapture = currentUpstreamFailureCapture()
       ready = new Promise((resolve, reject) => {
         Promise.resolve().then(async () => {
           await catalog?.ready?.()
@@ -143,6 +145,7 @@ export function openaiCodexSubscriptionProvider({
                 try { relayMetadata.retryAfterMs = quotaRetryAfterMs(await transformed.clone().json()) } catch { /* original response remains authoritative */ }
               }
               return guardSseModel(transformed, target, requestedModel, event => {
+                captureUpstreamFailureFrame(event, failureCapture)
                 if (event?.type !== 'response.failed' && event?.type !== 'error') return
                 const delay = quotaRetryAfterMs(event.response?.error ?? event.error)
                 if (delay > 0) relayMetadata.retryAfterMs = delay
