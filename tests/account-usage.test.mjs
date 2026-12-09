@@ -115,3 +115,24 @@ test('account pool excludes disabled accounts and weights independent windows by
   assert.equal(pool.accounts.length, 2)
   assert.doesNotMatch(JSON.stringify(pool), /access|refresh|chatgpt_account_id/u)
 })
+
+test('account pool counts Team / Business / Enterprise / Edu seats like Plus instead of failing them', async () => {
+  let current
+  const plans = { plus: 'plus', team: 'team', business: 'business', unknown: 'mystery' }
+  const accountVault = { async list() { return Object.keys(plans).map(id => ({ id, enabled: true })) } }
+  const store = {
+    async withAccount(id, operation) { current = id; return operation() },
+    async read() { return { access: access(plans[current]) } },
+  }
+  const service = createAccountUsageService({
+    accountVault, store,
+    createReader: () => ({ async read() { return { rateLimits: [{ id: 'codex', windows: [
+      { windowSeconds: 604_800, remainingPercent: 50, resetsAt: 1_900_500_000 },
+    ] }] } } }),
+  })
+  const pool = await service.readPool()
+  assert.equal(pool.total, 4)
+  assert.equal(pool.failed, 1)
+  assert.deepEqual(pool.accounts.map(row => row.weight ?? null), [1, 1, 1, null])
+  assert.equal(pool.windows.week.capacity, 3)
+})

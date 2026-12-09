@@ -36,6 +36,8 @@ function planWeight(access) {
     if (plan === 'plus') return 1
     if (['prolite', 'pro-lite', 'pro_lite', 'self_serve_business_prolite'].includes(plan)) return 5
     if (plan === 'pro') return 20
+    // Team / Business / Enterprise / Edu 的 Codex 额度按席位计，量级与 Plus 相当；按 1 计入额度池。
+    if (['team', 'business', 'enterprise', 'edu'].includes(plan)) return 1
   } catch { /* Unknown plan is excluded rather than assigned an invented capacity. */ }
   return undefined
 }
