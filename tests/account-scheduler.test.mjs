@@ -24,6 +24,10 @@ test('classifies quota and overload failures for account failover', () => {
   assert.equal(classifyFailure({ status: 429, message: 'usage_limit_reached resets_in_seconds: 120' }).reason, 'quota')
   assert.equal(classifyFailure({ status: 503, message: 'server_is_overloaded' }).reason, 'transient')
   assert.equal(classifyFailure({ status: 429, code: 'SERVER_OVERLOADED', message: 'server_is_overloaded' }).scope, 'provider')
+  // Codex 有时只回人话，不带 code/status；也必须换账号接力，而不是直接把错误甩给会话。
+  const plain = classifyFailure({ code: 'PI_AI_ERROR', message: 'Codex error: Our servers are currently overloaded. Please try again later.' })
+  assert.equal(plain.retryable, true)
+  assert.equal(plain.scope, 'provider')
   assert.equal(classifyFailure({ status: 400, message: 'bad request' }).retryable, false)
   assert.equal(classifyFailure({ status: 400, message: 'model gpt-6-sol is not available for this account' }).reason, 'model-access')
   assert.equal(classifyFailure({ code: 'MODEL_ACCESS_DENIED' }).retryable, true)

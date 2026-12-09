@@ -36,7 +36,7 @@ function classifyFailure(failure = {}) {
     || ['USAGE_LIMIT_REACHED', 'QUOTA_EXHAUSTED', 'INSUFFICIENT_QUOTA'].includes(code)) {
     return { retryable: true, scope: 'model', reason: 'quota', cooldownMs: resetDelayFromMessage(message) ?? retryAfterMs ?? 15 * 60 * 1000 }
   }
-  if (/OVERLOAD|CAPACITY/u.test(code) || /server_is_overloaded|selected model is at capacity|model_at_capacity/iu.test(message)) {
+  if (/OVERLOAD|CAPACITY/u.test(code) || /server_is_overloaded|servers? (?:are|is) (?:currently )?overloaded|selected model is at capacity|model_at_capacity/iu.test(message)) {
     return { retryable: true, scope: 'provider', reason: 'transient', cooldownMs: retryAfterMs ?? 10 * 1000 }
   }
   if (status === 429 || code.includes('RATE_LIMIT')) {
