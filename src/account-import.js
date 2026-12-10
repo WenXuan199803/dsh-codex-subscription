@@ -82,11 +82,49 @@ function collectCandidates(value, out, seen = new Set()) {
   for (const child of Object.values(value)) collectCandidates(child, out, seen)
 }
 
+// Pasted text may hold several account files back to back ("{...}{...}", one per
+// line, separated by commas or stray notes). Pull out every top-level JSON
+// object/array that parses; ignore everything else.
+function splitJsonValues(source) {
+  const values = []
+  let index = 0
+  while (index < source.length) {
+    const open = source[index]
+    if (open !== '{' && open !== '[') { index += 1; continue }
+    let depth = 0
+    let inString = false
+    let end = -1
+    for (let cursor = index; cursor < source.length; cursor += 1) {
+      const char = source[cursor]
+      if (inString) {
+        if (char === '\\') cursor += 1
+        else if (char === '"') inString = false
+        continue
+      }
+      if (char === '"') inString = true
+      else if (char === '{' || char === '[') depth += 1
+      else if (char === '}' || char === ']') {
+        depth -= 1
+        if (depth === 0) { end = cursor; break }
+      }
+    }
+    if (end < 0) break
+    try {
+      values.push(JSON.parse(source.slice(index, end + 1)))
+      index = end + 1
+    } catch {
+      index += 1
+    }
+  }
+  return values
+}
+
 function parseJsonBytes(bytes, fallbackLabel) {
+  const source = Buffer.from(bytes).toString('utf8').replace(/^\uFEFF/u, '')
   let parsed
-  try { parsed = JSON.parse(Buffer.from(bytes).toString('utf8')) } catch { return [] }
+  try { parsed = [JSON.parse(source)] } catch { parsed = splitJsonValues(source) }
   const out = []
-  collectCandidates(parsed, out)
+  for (const value of parsed) collectCandidates(value, out)
   return out.map((entry, index) => ({
     ...entry,
     label: entry.label ?? (out.length === 1 ? fallbackLabel : `${fallbackLabel} ${index + 1}`),

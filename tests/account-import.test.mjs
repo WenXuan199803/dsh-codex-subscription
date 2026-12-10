@@ -111,3 +111,23 @@ test('imports account id from CPA metadata and from the official access-token cl
   })
   assert.equal(fromJwt[0].credential.accountId, 'acc-jwt')
 })
+
+test('imports several account files pasted back to back as plain text', () => {
+  const pasted = [
+    '﻿' + JSON.stringify(cpa('paste-a'), null, 2),
+    '第二个账号：',
+    JSON.stringify(cpa('paste-b', { note: 'brace } inside "string" {' })) + ',',
+    JSON.stringify([cpa('paste-c')]),
+    '{not json}',
+    JSON.stringify(cpa('paste-a')),
+  ].join('\n')
+  const imported = parseAccountImport({ name: 'pasted.json', encoded: Buffer.from(pasted).toString('base64') })
+  assert.deepEqual(imported.map(entry => entry.credential.email), ['paste-a@example.com', 'paste-b@example.com', 'paste-c@example.com'])
+})
+
+test('pasted text without any account still reports no accounts', () => {
+  assert.throws(
+    () => parseAccountImport({ name: 'pasted.json', encoded: Buffer.from('hello {oops} [1,2]').toString('base64') }),
+    /No Codex OAuth accounts were found/u,
+  )
+})

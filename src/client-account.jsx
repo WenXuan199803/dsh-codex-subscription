@@ -15,6 +15,15 @@ async function importPayload(file) {
   }
   return { name: file.name, encoded: btoa(binary) }
 }
+function pastedPayload(text) {
+  const bytes = new TextEncoder().encode(text)
+  if (bytes.length === 0 || bytes.length > MAX_IMPORT_FILE_BYTES) throw new Error('粘贴内容必须小于 6 MiB')
+  let binary = ''
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(offset, Math.min(bytes.length, offset + 0x8000)))
+  }
+  return { name: 'pasted.json', encoded: btoa(binary) }
+}
 const quotaWindowLabel = seconds => {
   if (seconds >= 17_100 && seconds <= 18_900) return '5h'
   if (seconds >= 574_560 && seconds <= 635_040) return '周'
@@ -105,6 +114,8 @@ export function AccountCard({ rpc, t, account, setAccount, onSignedOut }) {
   const [error, setError] = useState()
   const [scheduler, setScheduler] = useState()
   const [importSummary, setImportSummary] = useState()
+  const [pasteOpen, setPasteOpen] = useState(false)
+  const [pasteText, setPasteText] = useState('')
   const [accountUsage, setAccountUsage] = useState({})
   const [accountUsageError, setAccountUsageError] = useState(false)
   const visibleAccountUsage = Object.fromEntries(accounts.map(candidate => {
@@ -275,6 +286,14 @@ export function AccountCard({ rpc, t, account, setAccount, onSignedOut }) {
     const files = [...(event.currentTarget.files ?? [])]
     event.currentTarget.value = ''
     if (files.length === 0) return
+    runImport(files.map(file => () => importPayload(file)))
+  }
+  const importPasted = () => {
+    const text = pasteText.trim()
+    if (text === '') return
+    runImport([async () => pastedPayload(text)], () => { setPasteText(''); setPasteOpen(false) })
+  }
+  const runImport = (payloads, onDone) => {
     setBusy(true); setError(undefined); setImportSummary(undefined)
     void (async () => {
       let added = 0
@@ -282,8 +301,8 @@ export function AccountCard({ rpc, t, account, setAccount, onSignedOut }) {
       let duplicates = 0
       let total
       let nextAccount
-      for (const file of files) {
-        const result = await call('account/import', await importPayload(file))
+      for (const payload of payloads) {
+        const result = await call('account/import', await payload())
         added += result.added ?? 0
         updated += result.updated ?? 0
         duplicates += result.duplicates ?? 0
@@ -292,6 +311,7 @@ export function AccountCard({ rpc, t, account, setAccount, onSignedOut }) {
       }
       if (nextAccount) setAccount(nextAccount)
       setImportSummary(`新增 ${added} 个，更新 ${updated} 个，跳过 ${duplicates} 个完全相同账号${total === undefined ? '' : `，当前共 ${total} 个`}`)
+      onDone?.()
       setScheduler(await call('scheduler/status'))
       loadAccountUsage(true)
       notifyQuickQuota()
@@ -321,10 +341,12 @@ export function AccountCard({ rpc, t, account, setAccount, onSignedOut }) {
       <div className="codexSubscriptionActions">{signedIn ? <>
         <Button type="button" variant="outline" disabled={quotaBusy || loginVisible} onClick={() => loadAccountUsage(true)}>{quotaBusy ? '刷新中…' : '刷新额度'}</Button>
         <Button type="button" variant="outline" disabled={busy || loginVisible} onClick={() => importRef.current?.click()}>导入账号 / ZIP</Button>
+        <Button type="button" variant="outline" disabled={busy || loginVisible} onClick={() => setPasteOpen(value => !value)}>粘贴导入</Button>
         <Button type="button" variant="outline" disabled={busy || loginVisible} onClick={() => { setFlow(undefined); setAdding(true) }}>{t('addAccount')}</Button>
         <Button type="button" variant="outline" disabled={busy || loginVisible} onClick={logout}>{t('signOutAll')}</Button>
       </> : accountReady && (flow === undefined || ['failed', 'cancelled'].includes(flow.phase)) ? <>
         <Button type="button" variant="outline" disabled={busy} onClick={() => importRef.current?.click()}>导入账号 / ZIP</Button>
+        <Button type="button" variant="outline" disabled={busy} onClick={() => setPasteOpen(value => !value)}>粘贴导入</Button>
         <Button type="button" variant="primary" disabled={busy} onClick={() => begin('browser')}>{t('browserLogin')}</Button>
         <Button type="button" variant="outline" disabled={busy} onClick={() => begin('device_code')}>{t('deviceLogin')}</Button>
       </> : null}</div>
@@ -352,6 +374,7 @@ export function AccountCard({ rpc, t, account, setAccount, onSignedOut }) {
     {flow?.phase === 'waiting_device' ? <div className="codexSubscriptionFlow"><p>{t('deviceHint')}</p><code className="codexSubscriptionCode">{flow.deviceCode?.userCode}</code><a href={flow.deviceCode?.verificationUri} target="_blank" rel="noreferrer">{t('openLogin')}</a><p>{t('waiting')}</p><Button type="button" variant="outline" disabled={busy} onClick={cancel}>{t('cancel')}</Button></div> : null}
     {flow?.phase === 'waiting_input' ? <form className="codexSubscriptionFlow" onSubmit={submit}><p>{t('manualCode')}</p><Input className="codexSubscriptionInput" value={manualCode} onChange={event => setManualCode(event.currentTarget.value)} autoComplete="off" spellCheck={false} /><div className="codexSubscriptionActions"><Button type="submit" variant="primary" disabled={busy || manualCode.trim() === ''}>{t('submit')}</Button><Button type="button" variant="outline" disabled={busy} onClick={cancel}>{t('cancel')}</Button></div></form> : null}
     {flow !== undefined && ['starting', 'waiting_browser'].includes(flow.phase) ? <div className="codexSubscriptionFlow"><p>{t('waiting')}</p>{flow.authUrl === undefined ? null : <a href={flow.authUrl} target="_blank" rel="noreferrer">{t('openLogin')}</a>}<Button type="button" variant="outline" disabled={busy} onClick={cancel}>{t('cancel')}</Button></div> : null}
+    {pasteOpen ? <div className="codexSubscriptionFlow"><p className="codexSubscriptionPreferenceHint">把一个或多个账号文件（JSON）的内容整段粘贴进来，可以直接首尾相连、空行分隔，夹杂说明文字也没关系，会自动识别出全部账号。</p><textarea className="codexSubscriptionPaste" value={pasteText} onChange={event => setPasteText(event.currentTarget.value)} placeholder={'{ "access_token": "…", "refresh_token": "…", … }\n{ … }'} autoComplete="off" spellCheck={false} disabled={busy} /><div className="codexSubscriptionActions"><Button type="button" variant="primary" disabled={busy || pasteText.trim() === ''} onClick={importPasted}>识别并导入</Button><Button type="button" variant="outline" disabled={busy} onClick={() => { setPasteOpen(false); setPasteText('') }}>{t('cancel')}</Button></div></div> : null}
     {importSummary !== undefined ? <p className="codexSubscriptionPreferenceHint" role="status">{importSummary}</p> : null}
     {flow?.phase === 'failed' || error !== undefined ? <p className="codexSubscriptionError" role="alert">{error ?? t('failed')}</p> : null}
   </div>
